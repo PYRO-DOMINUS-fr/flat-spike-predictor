@@ -35,4 +35,9 @@ db.headers.update({
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
+
 def flat_get(path_or_url, params=None):
+    url = path_or_url if path_or_url.startswith("https://") else f"{FLAT_BASE}{path_or_url}"
+    response = session.get(url, params=params, timeout=TIMEOUT)
+    response.raise_for_status()
+    return response
