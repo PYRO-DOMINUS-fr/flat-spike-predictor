@@ -16,6 +16,7 @@ MAX_CREATORS_PER_RUN = int(os.getenv("MAX_CREATORS_PER_RUN", "250"))
 MAX_DISCOVERY_SCORES_PER_RUN = int(os.getenv("MAX_DISCOVERY_SCORES_PER_RUN", "20"))
 KNOWN_CREATOR_IDS = set()
 DISCOVERED_CANDIDATE_IDS = set()
+DISCOVERY_SCORES_SCANNED = 0
 DISCOVERY_USERNAMES = []
 try:
     with open("config.json", "r", encoding="utf-8") as f:
