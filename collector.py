@@ -4,20 +4,35 @@ import os
 import re
 import statistics
 import sys
+import time
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import requests
 
 FLAT_BASE = "https://api.flat.io/v2"
 TIMEOUT = 30
+
+# Keep each hourly run comfortably below Flat's request limits.
 MAX_SCORES_PER_CREATOR = int(os.getenv("MAX_SCORES_PER_CREATOR", "100"))
-MAX_CREATORS_PER_RUN = int(os.getenv("MAX_CREATORS_PER_RUN", "250"))
-MAX_DISCOVERY_SCORES_PER_RUN = int(os.getenv("MAX_DISCOVERY_SCORES_PER_RUN", "20"))
+MAX_CREATORS_PER_RUN = int(os.getenv("MAX_CREATORS_PER_RUN", "50"))
+MAX_CANDIDATES_PER_RUN = int(os.getenv("MAX_CANDIDATES_PER_RUN", "50"))
+MAX_DISCOVERY_SCORES_PER_RUN = int(os.getenv("MAX_DISCOVERY_SCORES_PER_RUN", "10"))
+MAX_SCORE_DETAILS_PER_RUN = int(os.getenv("MAX_SCORE_DETAILS_PER_RUN", "100"))
+
+FLAT_MIN_REQUEST_INTERVAL = float(os.getenv("FLAT_MIN_REQUEST_INTERVAL", "0.35"))
+FLAT_MAX_RETRIES = int(os.getenv("FLAT_MAX_RETRIES", "5"))
+FLAT_BACKOFF_BASE = float(os.getenv("FLAT_BACKOFF_BASE", "2"))
+FLAT_BACKOFF_CAP = float(os.getenv("FLAT_BACKOFF_CAP", "90"))
+
 KNOWN_CREATOR_IDS = set()
 DISCOVERED_CANDIDATE_IDS = set()
 DISCOVERY_SCORES_SCANNED = 0
+SCORE_DETAILS_FETCHED = 0
+LAST_FLAT_REQUEST_AT = 0.0
 DISCOVERY_USERNAMES = []
+
 try:
     with open("config.json", "r", encoding="utf-8") as f:
         DISCOVERY_USERNAMES = json.load(f).get("creator_usernames", [])
@@ -28,7 +43,7 @@ flat = requests.Session()
 flat.headers.update({
     "Authorization": f"Bearer {os.environ['FLAT_API_TOKEN']}",
     "Accept": "application/json",
-    "User-Agent": "FlatPublishPredictor/0.4",
+    "User-Agent": "FlatPublishPredictor/0.5",
 })
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
@@ -52,22 +67,95 @@ def iso(value=None):
     return (value or now()).isoformat()
 
 
+def _retry_after_seconds(response):
+    """Read Retry-After as seconds or an HTTP date."""
+    value = response.headers.get("Retry-After") if response is not None else None
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            when = parsedate_to_datetime(value)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return max(0.0, (when - now()).total_seconds())
+        except Exception:
+            return None
+
+
 def flat_get(path, params=None):
+    """GET from Flat with global pacing, Retry-After support, and backoff."""
+    global LAST_FLAT_REQUEST_AT
+
     url = path if path.startswith("https://") else f"{FLAT_BASE}{path}"
-    r = flat.get(url, params=params, timeout=TIMEOUT)
-    r.raise_for_status()
-    return r
+    last_error = None
+
+    for attempt in range(FLAT_MAX_RETRIES + 1):
+        wait_for_spacing = FLAT_MIN_REQUEST_INTERVAL - (time.monotonic() - LAST_FLAT_REQUEST_AT)
+        if wait_for_spacing > 0:
+            time.sleep(wait_for_spacing)
+
+        try:
+            response = flat.get(url, params=params, timeout=TIMEOUT)
+            LAST_FLAT_REQUEST_AT = time.monotonic()
+
+            if response.status_code == 429 or response.status_code in (500, 502, 503, 504):
+                last_error = requests.HTTPError(
+                    f"{response.status_code} from Flat: {response.text[:300]}",
+                    response=response,
+                )
+                if attempt >= FLAT_MAX_RETRIES:
+                    raise last_error
+
+                retry_after = _retry_after_seconds(response)
+                backoff = min(FLAT_BACKOFF_CAP, FLAT_BACKOFF_BASE * (2 ** attempt))
+                delay = max(retry_after or 0.0, backoff)
+                print(
+                    f"Flat returned HTTP {response.status_code}; "
+                    f"retry {attempt + 1}/{FLAT_MAX_RETRIES} in {delay:.1f}s",
+                    flush=True,
+                )
+                time.sleep(delay)
+                continue
+
+            response.raise_for_status()
+            return response
+
+        except requests.HTTPError:
+            raise
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt >= FLAT_MAX_RETRIES:
+                raise
+            delay = min(FLAT_BACKOFF_CAP, FLAT_BACKOFF_BASE * (2 ** attempt))
+            print(
+                f"Flat network error; retry {attempt + 1}/{FLAT_MAX_RETRIES} "
+                f"in {delay:.1f}s: {exc}",
+                flush=True,
+            )
+            time.sleep(delay)
+
+    raise last_error or RuntimeError("Flat request failed without an error message.")
 
 
 def sb(method, table, params=None, payload=None, prefer=None):
     headers = {}
     if prefer:
         headers["Prefer"] = prefer
-    r = db.request(method, f"{SUPABASE_URL}/rest/v1/{table}",
-                   params=params, json=payload, headers=headers or None, timeout=TIMEOUT)
-    if not r.ok:
-        raise RuntimeError(f"Supabase {method} {table} HTTP {r.status_code}: {r.text[:1200]}")
-    return r
+    response = db.request(
+        method,
+        f"{SUPABASE_URL}/rest/v1/{table}",
+        params=params,
+        json=payload,
+        headers=headers or None,
+        timeout=TIMEOUT,
+    )
+    if not response.ok:
+        raise RuntimeError(
+            f"Supabase {method} {table} HTTP {response.status_code}: {response.text[:1200]}"
+        )
+    return response
 
 
 def rows(response):
@@ -78,18 +166,18 @@ def rows(response):
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
-        for k in ("data", "results", "items"):
-            if isinstance(data.get(k), list):
-                return data[k]
+        for key in ("data", "results", "items"):
+            if isinstance(data.get(key), list):
+                return data[key]
     return []
 
 
 def next_link(header):
     for part in (header or "").split(","):
         if 'rel="next"' in part:
-            m = re.search(r"<([^>]+)>", part)
-            if m:
-                return m.group(1)
+            match = re.search(r"<([^>]+)>", part)
+            if match:
+                return match.group(1)
     return None
 
 
@@ -97,36 +185,56 @@ def get_scores(user_id):
     url = f"{FLAT_BASE}/users/{quote(str(user_id), safe='')}/scores"
     result, params = [], None
     while url and len(result) < MAX_SCORES_PER_CREATOR:
-        r = flat_get(url, params)
-        result.extend(rows(r))
-        url, params = next_link(r.headers.get("Link")), None
+        response = flat_get(url, params)
+        result.extend(rows(response))
+        url, params = next_link(response.headers.get("Link")), None
     return result[:MAX_SCORES_PER_CREATOR]
 
 
 def val(obj, *keys):
-    for k in keys:
-        if isinstance(obj, dict) and obj.get(k) is not None:
-            return obj[k]
+    for key in keys:
+        if isinstance(obj, dict) and obj.get(key) is not None:
+            return obj[key]
     return None
 
 
 def stat(score, name, period="total"):
-    x = score.get(name)
-    if isinstance(x, dict):
-        return x.get(period)
-    if isinstance(x, (int, float)) and period == "total":
-        return x
+    value = score.get(name)
+    if isinstance(value, dict):
+        return value.get(period)
+    if isinstance(value, (int, float)) and period == "total":
+        return value
     return None
 
 
 def upsert(table, payload, conflict):
-    sb("POST", table, {"on_conflict": conflict}, payload, "resolution=merge-duplicates,return=minimal")
+    sb(
+        "POST",
+        table,
+        {"on_conflict": conflict},
+        payload,
+        "resolution=merge-duplicates,return=minimal",
+    )
+
+
+def is_transient_error(exc):
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return (
+        status == 429
+        or (status is not None and status >= 500)
+        or isinstance(exc, requests.RequestException)
+    )
 
 
 def register_candidate(identifier, source, username=None, source_url=None):
     """Queue a creator once without resetting an existing candidate's status."""
     identifier = str(identifier or "").strip()
-    if not identifier or identifier in KNOWN_CREATOR_IDS or identifier in DISCOVERED_CANDIDATE_IDS:
+    if (
+        not identifier
+        or identifier in KNOWN_CREATOR_IDS
+        or identifier in DISCOVERED_CANDIDATE_IDS
+    ):
         return False
 
     payload = {
@@ -137,10 +245,9 @@ def register_candidate(identifier, source, username=None, source_url=None):
         "last_seen": iso(),
         "status": "pending",
     }
-    # Ignore duplicate creator_id rows. In particular, do not turn accepted/failed
-    # candidates back into pending every hour.
     sb(
-        "POST", "discovery_candidates",
+        "POST",
+        "discovery_candidates",
         {"on_conflict": "creator_id"},
         payload,
         "resolution=ignore-duplicates,return=minimal",
@@ -150,12 +257,9 @@ def register_candidate(identifier, source, username=None, source_url=None):
 
 
 def _person_records(value):
-    """Normalize user/collaborator payloads into a list of public user objects."""
     if isinstance(value, dict):
-        # Collaborator API records usually wrap the public profile in `user`.
         if isinstance(value.get("user"), dict):
             return [value["user"]]
-        # A direct public profile has an id and may have a username.
         if value.get("id"):
             return [value]
         return []
@@ -168,18 +272,14 @@ def _person_records(value):
 
 
 def discover_score_people(score, score_id, owning_creator_id):
-    """Queue unfamiliar users exposed in score metadata."""
     possible_fields = ("user", "owner", "creator", "collaborators", "users")
     found = 0
     for field in possible_fields:
         for person in _person_records(score.get(field)):
             person_id = person.get("id") or person.get("_id")
-            if not person_id:
+            if not person_id or str(person_id) == str(owning_creator_id):
                 continue
-            person_id = str(person_id)
-            if person_id == str(owning_creator_id):
-                continue
-            username = person.get("username") or person.get("name") or person_id
+            username = person.get("username") or person.get("name") or str(person_id)
             if register_candidate(
                 person_id,
                 f"score_metadata:{score_id}",
@@ -191,12 +291,10 @@ def discover_score_people(score, score_id, owning_creator_id):
 
 
 def discover_score_collaborators(score_id, owning_creator_id):
-    """Try the documented score-collaborators listing endpoint on a small sample."""
     try:
         response = flat_get(f"/scores/{quote(str(score_id), safe='')}/collaborators")
-        data = rows(response)
         found = 0
-        for person in _person_records(data):
+        for person in _person_records(rows(response)):
             person_id = person.get("id") or person.get("_id")
             if not person_id or str(person_id) == str(owning_creator_id):
                 continue
@@ -210,20 +308,19 @@ def discover_score_collaborators(score_id, owning_creator_id):
                 found += 1
         return found
     except requests.HTTPError as exc:
-        # Public-score visibility does not necessarily grant collaborator-list access.
         status = getattr(exc.response, "status_code", None)
         if status not in (401, 403, 404):
-            print(f"Collaborator discovery unavailable for score {score_id}: {exc}", flush=True)
+            print(f"Collaborator discovery deferred for {score_id}: {exc}", flush=True)
         return 0
     except Exception as exc:
-        print(f"Collaborator discovery skipped for score {score_id}: {exc}", flush=True)
+        print(f"Collaborator discovery skipped for {score_id}: {exc}", flush=True)
         return 0
 
 
 def save_creator(profile, source="authenticated_account"):
-    cid = str(profile["id"])
+    creator_id = str(profile["id"])
     upsert("creators", {
-        "id": cid,
+        "id": creator_id,
         "username": val(profile, "username", "name"),
         "display_name": val(profile, "displayName", "display_name"),
         "followers": val(profile, "followersCount", "followers"),
@@ -234,29 +331,47 @@ def save_creator(profile, source="authenticated_account"):
         "last_collected_at": iso(),
         "is_active": True,
     }, "id")
-    return cid
+    return creator_id
 
 
 def resolve_profile(identifier):
-    # Try as a Flat user ID/username using the documented public user endpoint.
-    r = flat_get(f"/users/{quote(str(identifier), safe='')}")
-    return r.json()
+    response = flat_get(f"/users/{quote(str(identifier), safe='')}")
+    return response.json()
 
 
-def save_score(score, creator_id):
-    sid = score.get("id")
-    if not sid:
+def score_needs_details(score):
+    """Only spend a detail request when the score-list result lacks useful fields."""
+    metric_names = ("views", "likes", "plays", "comments")
+    has_any_metric = any(stat(score, name, "total") is not None for name in metric_names)
+    has_title = val(score, "title", "name") is not None
+    return not has_any_metric or not has_title
+
+
+def save_score(score, creator_id, warnings):
+    global SCORE_DETAILS_FETCHED
+
+    score_id = score.get("id")
+    if not score_id:
         return False
-    details = flat_get(f"/scores/{quote(str(sid), safe='')}").json()
-    full = dict(score)
-    if isinstance(details, dict):
-        full.update(details)
 
-    discover_score_people(score, sid, creator_id)
-    discover_score_people(full, sid, creator_id)
+    full = dict(score)
+
+    # The user-score listing already contains much of the useful data. Avoid
+    # a detail request for every score; enrich only a limited number per run.
+    if score_needs_details(score) and SCORE_DETAILS_FETCHED < MAX_SCORE_DETAILS_PER_RUN:
+        try:
+            details = flat_get(f"/scores/{quote(str(score_id), safe='')}")
+            SCORE_DETAILS_FETCHED += 1
+            detail_data = details.json()
+            if isinstance(detail_data, dict):
+                full.update(detail_data)
+        except Exception as exc:
+            warnings.append(f"Score detail deferred {score_id}: {exc}")
+
+    discover_score_people(full, score_id, creator_id)
 
     upsert("scores", {
-        "id": str(sid),
+        "id": str(score_id),
         "creator_id": creator_id,
         "title": val(full, "title", "name"),
         "description": full.get("description"),
@@ -265,8 +380,8 @@ def save_score(score, creator_id):
         "last_updated": iso(),
     }, "id")
 
-    snap = {
-        "score_id": str(sid),
+    snapshot = {
+        "score_id": str(score_id),
         "collected_at": iso(),
         "views_total": stat(full, "views", "total"),
         "views_weekly": stat(full, "views", "weekly"),
@@ -275,53 +390,76 @@ def save_score(score, creator_id):
         "plays_total": stat(full, "plays", "total"),
         "comments_total": stat(full, "comments", "total"),
     }
-    sb("POST", "score_snapshots", payload=snap)
+
+    # Do not create empty snapshots that could be mistaken for zero activity.
+    metric_values = [
+        snapshot["views_total"],
+        snapshot["likes_total"],
+        snapshot["plays_total"],
+        snapshot["comments_total"],
+    ]
+    if any(value is not None for value in metric_values):
+        sb("POST", "score_snapshots", payload=snapshot)
+
     return True
 
 
 def load_registered_creators():
-    r = sb("GET", "creators", {
+    response = sb("GET", "creators", {
         "select": "id,username,is_active",
         "is_active": "eq.true",
         "order": "last_updated.asc",
         "limit": str(MAX_CREATORS_PER_RUN),
     })
-    return rows(r)
+    return rows(response)
 
 
-def process_discovery_candidates():
+def process_discovery_candidates(warnings):
     candidates = rows(sb("GET", "discovery_candidates", {
         "select": "creator_id,username,source,status",
         "status": "eq.pending",
         "order": "first_seen.asc",
-        "limit": str(MAX_CREATORS_PER_RUN),
+        "limit": str(MAX_CANDIDATES_PER_RUN),
     }))
+
     accepted = 0
-    for c in candidates:
-        identifier = c.get("creator_id") or c.get("username")
+    for candidate in candidates:
+        identifier = candidate.get("creator_id") or candidate.get("username")
         try:
             profile = resolve_profile(identifier)
             if not profile.get("id"):
                 raise RuntimeError("User lookup returned no ID")
-            cid = save_creator(profile, c.get("source") or "discovery_candidate")
-            sb("PATCH", "discovery_candidates",
-               {"creator_id": f"eq.{c['creator_id']}"},
-               {"status": "accepted", "processed_at": iso()})
+
+            creator_id = save_creator(profile, candidate.get("source") or "discovery_candidate")
+            sb(
+                "PATCH",
+                "discovery_candidates",
+                {"creator_id": f"eq.{candidate['creator_id']}"},
+                {"status": "accepted", "processed_at": iso()},
+            )
             accepted += 1
-            print(f"Registered discovered creator {cid}", flush=True)
-        except Exception as e:
-            status_code = getattr(getattr(e, "response", None), "status_code", None)
-            transient = status_code == 429 or (status_code is not None and status_code >= 500)
-            update = {
-                "status": "pending" if transient else "failed",
-                "notes": str(e)[:500],
-            }
-            if not transient:
-                update["processed_at"] = iso()
-            sb("PATCH", "discovery_candidates",
-               {"creator_id": f"eq.{c['creator_id']}"},
-               update)
-            print(f"Discovery candidate {identifier} {'will retry' if transient else 'failed'}: {e}", flush=True)
+            print(f"Registered discovered creator {creator_id}", flush=True)
+
+        except Exception as exc:
+            if is_transient_error(exc):
+                warnings.append(f"Candidate temporarily deferred {identifier}: {exc}")
+                update = {"status": "pending", "notes": str(exc)[:500]}
+                print(f"Discovery candidate {identifier} will retry: {exc}", flush=True)
+            else:
+                update = {
+                    "status": "failed",
+                    "processed_at": iso(),
+                    "notes": str(exc)[:500],
+                }
+                print(f"Discovery candidate {identifier} failed: {exc}", flush=True)
+
+            sb(
+                "PATCH",
+                "discovery_candidates",
+                {"creator_id": f"eq.{candidate['creator_id']}"},
+                update,
+            )
+
     return accepted
 
 
@@ -330,77 +468,50 @@ def add_configured_candidates():
         register_candidate(name, "config.json")
 
 
-def previous_snapshot(score_id):
-    r = sb("GET", "score_snapshots", {
-        "select": "collected_at,views_total,likes_total,plays_total,comments_total",
-        "score_id": f"eq.{score_id}",
-        "order": "collected_at.desc",
-        "limit": "2",
-    })
-    data = rows(r)
-    return data[1] if len(data) > 1 else None
-
-
-def detect_score_anomaly(score_id, current_views, previous):
-    if current_views is None or previous is None or previous.get("views_total") is None:
-        return None
-    delta = max(0, current_views - previous["views_total"])
-    try:
-        previous_time = datetime.fromisoformat(previous["collected_at"].replace("Z", "+00:00"))
-        elapsed_hours = max((now() - previous_time).total_seconds() / 3600, 1)
-    except Exception:
-        elapsed_hours = 1
-    hourly = delta / elapsed_hours
-    # Conservative first-pass flag: at least 10 new views/hour and >= 4x historical prior interval rate
-    # Full baseline-based detection is computed after enough observations accrue.
-    if delta >= 10 and hourly >= 10:
-        sb("POST", "traffic_anomalies", payload={
-            "anomaly_type": "score_view_surge",
-            "score_id": str(score_id),
-            "observed_value": hourly,
-            "expected_value": None,
-            "severity": "watch",
-            "description": f"Score gained {delta} views across approximately {elapsed_hours:.1f} hours. Candidate surge; needs baseline comparison.",
-        })
-        return hourly
-    return None
-
-
 def aggregate_community():
-    # Use the newest two snapshots per score and calculate activity deltas.
-    scores = rows(sb("GET", "scores", {"select": "id,creator_id", "limit": "5000"}))
+    scores = rows(sb("GET", "scores", {
+        "select": "id,creator_id",
+        "limit": "5000",
+    }))
+
     view_deltas, like_deltas, play_deltas, comment_deltas = [], [], [], []
+
     for score in scores:
-        sid = score["id"]
-        snaps = rows(sb("GET", "score_snapshots", {
+        score_id = score["id"]
+        snapshots = rows(sb("GET", "score_snapshots", {
             "select": "collected_at,views_total,likes_total,plays_total,comments_total",
-            "score_id": f"eq.{sid}",
+            "score_id": f"eq.{score_id}",
             "order": "collected_at.desc",
             "limit": "2",
         }))
-        if len(snaps) < 2:
+        if len(snapshots) < 2:
             continue
-        newer, older = snaps[0], snaps[1]
+
+        newer, older = snapshots[0], snapshots[1]
         for field, target in (
             ("views_total", view_deltas),
             ("likes_total", like_deltas),
             ("plays_total", play_deltas),
             ("comments_total", comment_deltas),
         ):
-            a, b = newer.get(field), older.get(field)
-            if a is not None and b is not None:
-                target.append(max(0, int(a) - int(b)))
+            current, previous = newer.get(field), older.get(field)
+            if current is not None and previous is not None:
+                target.append(max(0, int(current) - int(previous)))
 
     if not view_deltas:
         print("Community aggregate skipped: not enough paired view snapshots yet.", flush=True)
         return
+
     ordered = sorted(view_deltas)
     median = statistics.median(ordered)
-    p90 = ordered[min(len(ordered)-1, math.ceil(0.9 * len(ordered))-1)]
+    p90 = ordered[min(len(ordered) - 1, math.ceil(0.9 * len(ordered)) - 1)]
     hour = now().replace(minute=0, second=0, microsecond=0)
+
     payload = {
         "hour": iso(hour),
-        "creators_sampled": len(set(s.get("creator_id") for s in scores if s.get("creator_id"))),
+        "creators_sampled": len({
+            score.get("creator_id") for score in scores if score.get("creator_id")
+        }),
         "scores_sampled": len(view_deltas),
         "views_delta": sum(view_deltas),
         "likes_delta": sum(like_deltas),
@@ -409,39 +520,71 @@ def aggregate_community():
         "median_view_growth": float(median),
         "p90_view_growth": float(p90),
     }
+
     upsert("hourly_community_stats", payload, "hour")
-    print(f"Community sample: {len(view_deltas)} scores, {sum(view_deltas)} views gained.", flush=True)
+    print(
+        f"Community sample: {len(view_deltas)} scores, "
+        f"{sum(view_deltas)} views gained.",
+        flush=True,
+    )
+
 
 def main():
-    print("Starting Flat community collection v0.4", flush=True)
+    global DISCOVERY_SCORES_SCANNED
+
+    print("Starting Flat community collection v0.5", flush=True)
+    print(
+        f"Limits: creators={MAX_CREATORS_PER_RUN}, "
+        f"candidates={MAX_CANDIDATES_PER_RUN}, "
+        f"score_details={MAX_SCORE_DETAILS_PER_RUN}, "
+        f"request_spacing={FLAT_MIN_REQUEST_INTERVAL:.2f}s",
+        flush=True,
+    )
+
     run_response = db.post(
         f"{SUPABASE_URL}/rest/v1/collection_runs",
         params={"select": "id"},
-        json={"started_at": iso(), "status": "running", "scores_collected": 0, "creators_collected": 0},
+        json={
+            "started_at": iso(),
+            "status": "running",
+            "scores_collected": 0,
+            "creators_collected": 0,
+        },
         headers={"Prefer": "return=representation"},
         timeout=TIMEOUT,
     )
     if not run_response.ok:
-        raise RuntimeError(f"Cannot create collection run: HTTP {run_response.status_code}: {run_response.text[:1000]}")
-    run_id = run_response.json()[0]["id"]
+        raise RuntimeError(
+            f"Cannot create collection run: HTTP {run_response.status_code}: "
+            f"{run_response.text[:1000]}"
+        )
 
-    errors, creators_count, score_count = [], 0, 0
+    run_id = run_response.json()[0]["id"]
+    warnings = []
+    fatal_errors = []
+    creators_count = 0
+    score_count = 0
+    discovered = 0
+
     try:
         me = flat_get("/me").json()
         save_creator(me, "authenticated_account")
         creators_count += 1
 
         registered = load_registered_creators()
-        KNOWN_CREATOR_IDS.update(str(x["id"]) for x in registered if x.get("id"))
+        KNOWN_CREATOR_IDS.update(
+            str(item["id"]) for item in registered if item.get("id")
+        )
         KNOWN_CREATOR_IDS.add(str(me["id"]))
 
         add_configured_candidates()
-        discovered = process_discovery_candidates()
+        discovered = process_discovery_candidates(warnings)
         print(f"New creators registered from candidate queue: {discovered}", flush=True)
 
         registered = load_registered_creators()
-        # Ensure the authenticated account is included even if it was absent from the query result.
-        creator_ids = list(dict.fromkeys(str(x["id"]) for x in registered))
+        creator_ids = list(dict.fromkeys(
+            str(item["id"]) for item in registered if item.get("id")
+        ))
         if str(me["id"]) not in creator_ids:
             creator_ids.insert(0, str(me["id"]))
 
@@ -450,32 +593,47 @@ def main():
                 profile = me if creator_id == str(me["id"]) else resolve_profile(creator_id)
                 save_creator(profile, "registered_creator")
                 creators_count += 1
+
                 score_list = get_scores(creator_id)
                 print(f"{creator_id}: {len(score_list)} public scores", flush=True)
-                global DISCOVERY_SCORES_SCANNED
+
+                # Collaborator discovery is intentionally sampled, not run for
+                # every score on every hourly collection.
                 for score in score_list:
-                    sid = score.get("id")
-                    if sid and DISCOVERY_SCORES_SCANNED < MAX_DISCOVERY_SCORES_PER_RUN:
-                        discover_score_collaborators(sid, creator_id)
+                    score_id = score.get("id")
+                    if score_id and DISCOVERY_SCORES_SCANNED < MAX_DISCOVERY_SCORES_PER_RUN:
+                        discover_score_collaborators(score_id, creator_id)
                         DISCOVERY_SCORES_SCANNED += 1
+
                 for score in score_list:
                     try:
-                        save_score(score, creator_id)
-                        score_count += 1
-                    except Exception as e:
-                        errors.append(f"Score {score.get('id')}: {e}")
-            except Exception as e:
-                errors.append(f"Creator {creator_id}: {e}")
+                        if save_score(score, creator_id, warnings):
+                            score_count += 1
+                    except Exception as exc:
+                        if is_transient_error(exc):
+                            warnings.append(f"Score deferred {score.get('id')}: {exc}")
+                        else:
+                            warnings.append(f"Score skipped {score.get('id')}: {exc}")
+
+            except Exception as exc:
+                if is_transient_error(exc):
+                    warnings.append(f"Creator temporarily deferred {creator_id}: {exc}")
+                else:
+                    warnings.append(f"Creator skipped {creator_id}: {exc}")
 
         aggregate_community()
-        final_status = "completed" if not errors else "completed_with_errors"
+
+        # Partial collection is still a successful run. The warning list is
+        # saved and printed, while the workflow continues to analytics.
+        final_status = "completed_with_warnings" if warnings else "completed"
         sb("PATCH", "collection_runs", {"id": f"eq.{run_id}"}, {
             "finished_at": iso(),
             "scores_collected": score_count,
             "creators_collected": creators_count,
             "status": final_status,
-            "error_message": "\n".join(errors)[:4000] if errors else None,
+            "error_message": "\n".join(warnings)[:4000] if warnings else None,
         })
+
         print(json.dumps({
             "run_id": run_id,
             "status": final_status,
@@ -483,15 +641,19 @@ def main():
             "scores_collected": score_count,
             "new_creators_registered": discovered,
             "collaborator_scores_scanned": DISCOVERY_SCORES_SCANNED,
-            "errors": errors[:15],
+            "score_details_fetched": SCORE_DETAILS_FETCHED,
+            "warnings_count": len(warnings),
+            "warnings": warnings[:20],
         }, indent=2), flush=True)
-        if errors:
+
+        if fatal_errors:
             sys.exit(1)
-    except Exception as e:
+
+    except Exception as exc:
         sb("PATCH", "collection_runs", {"id": f"eq.{run_id}"}, {
             "finished_at": iso(),
             "status": "failed",
-            "error_message": str(e)[:4000],
+            "error_message": str(exc)[:4000],
         })
         raise
 
