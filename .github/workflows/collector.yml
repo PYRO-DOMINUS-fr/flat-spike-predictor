@@ -4,20 +4,21 @@ name: Flat Community Analytics
 on:
   schedule:
     - cron: "*/30 * * * *"
-  workflow_dispatch:
-
-concurrency:
-  group: flat-community-collection
-  cancel-in-progress: false
 
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: flat-community-collection
+  cancel-in-progress: false
+
 jobs:
   collect-and-analyze:
+    name: Collect and Analyze Flat.io Data
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Check out repository
